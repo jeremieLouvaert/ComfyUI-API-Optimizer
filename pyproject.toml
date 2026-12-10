@@ -1,8 +1,9 @@
 [project]
 name = "comfyui-api-optimizer"
 description = "API cost tracking, deterministic hash caching, and lazy execution bypass for cloud API workflows"
-version = "1.4.2"
+version = "1.4.3"
 license = { file = "LICENSE" }
+dependencies = ["filelock"]
 
 [project.urls]
 Repository = "https://github.com/jeremieLouvaert/ComfyUI-API-Optimizer"

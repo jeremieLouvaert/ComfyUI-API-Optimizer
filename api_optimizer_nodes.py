@@ -1,9 +1,11 @@
 import os
+import re
 import json
 import hashlib
+import pickle
 import time
 import torch
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 
 try:
@@ -51,6 +53,88 @@ any_type = AnyType("*")
 THUMBNAIL_MAX_SIZE = 256
 SIDECAR_SUFFIX = ".json"
 THUMBNAIL_SUFFIX = ".thumb.png"
+_HASH_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+class UnsafePickleError(RuntimeError):
+    """Raised when a cached .pt file requires unsafe pickle deserialization."""
+
+
+def _validate_hash_key(hash_key):
+    """Ensure hash_key is a safe filename stem (blocks path traversal)."""
+    if not isinstance(hash_key, str) or not _HASH_KEY_RE.fullmatch(hash_key):
+        raise ValueError(
+            f"[API Vault] Invalid hash_key {hash_key!r}. "
+            "Must be 1-128 characters matching [A-Za-z0-9_-]."
+        )
+    return hash_key
+
+
+def _safe_vault_path(vault_dir, filename):
+    """Resolve a filename inside vault_dir and verify it cannot escape the vault."""
+    vault_real = os.path.realpath(vault_dir)
+    target_real = os.path.realpath(os.path.join(vault_real, filename))
+    if os.path.commonpath([vault_real, target_real]) != vault_real or target_real == vault_real:
+        raise ValueError(f"[API Vault] Path escapes vault directory: {filename!r}")
+    return target_real
+
+
+def _cleanup_vault_files(vault_dir, hash_key):
+    """Remove .pt, .json sidecar, and .thumb.png for an expired or corrupt entry.
+
+    Caller should remove the .pt.lock file separately after releasing FileLock
+    (required on Windows where an open lock handle cannot be unlinked).
+    """
+    for suffix in (".pt", SIDECAR_SUFFIX, THUMBNAIL_SUFFIX):
+        try:
+            path = _safe_vault_path(vault_dir, f"{hash_key}{suffix}")
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def _safe_torch_load(file_path):
+    """Load a .pt vault entry safely using weights_only=True by default.
+
+    Standard ComfyUI payloads (tensors, latents, conditioning, dicts, lists,
+    tuples, and primitives) load cleanly under weights_only=True without
+    executing arbitrary pickle code. Set COMFYUI_HASH_VAULT_ALLOW_UNSAFE_PICKLE=1
+    only if you intentionally cache custom Python objects in a trusted vault.
+    """
+    try:
+        return torch.load(file_path, map_location="cpu", weights_only=True)
+    except TypeError:
+        # PyTorch < 2.0 fallback where weights_only kwarg did not exist
+        return torch.load(file_path, map_location="cpu")
+    except (pickle.UnpicklingError, RuntimeError) as e:
+        msg = str(e).lower()
+        is_weights_only_refusal = (
+            "weights only load failed" in msg
+            or "unsupported global" in msg
+            or "add_safe_globals" in msg
+            or "weights_only" in msg
+        )
+        if not is_weights_only_refusal:
+            raise
+
+        allow_unsafe = os.environ.get("COMFYUI_HASH_VAULT_ALLOW_UNSAFE_PICKLE", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if allow_unsafe:
+            print(
+                f"⚠️ [API Vault] weights_only=True rejected {os.path.basename(file_path)}; "
+                "falling back to weights_only=False because "
+                "COMFYUI_HASH_VAULT_ALLOW_UNSAFE_PICKLE is enabled."
+            )
+            return torch.load(file_path, map_location="cpu", weights_only=False)
+
+        raise UnsafePickleError(
+            f"[API Vault] Refusing unsafe pickle deserialization for {os.path.basename(file_path)}: {e}. "
+            "Set COMFYUI_HASH_VAULT_ALLOW_UNSAFE_PICKLE=1 only if this trusted cache contains custom Python objects."
+        ) from e
 
 
 def _find_image_tensor(data):
@@ -143,8 +227,9 @@ def _summarize_payload(data):
 
 def _write_sidecar(vault_dir, hash_key, cpu_data, label):
     """Write {hash_key}.json (+ optional {hash_key}.thumb.png). Caller must already hold the vault lock."""
-    sidecar_path = os.path.join(vault_dir, f"{hash_key}{SIDECAR_SUFFIX}")
-    thumbnail_path = os.path.join(vault_dir, f"{hash_key}{THUMBNAIL_SUFFIX}")
+    _validate_hash_key(hash_key)
+    sidecar_path = _safe_vault_path(vault_dir, f"{hash_key}{SIDECAR_SUFFIX}")
+    thumbnail_path = _safe_vault_path(vault_dir, f"{hash_key}{THUMBNAIL_SUFFIX}")
     now_iso = datetime.now(timezone.utc).isoformat()
 
     image_tensor = _find_image_tensor(cpu_data)
@@ -170,12 +255,15 @@ def _write_sidecar(vault_dir, hash_key, cpu_data, label):
 
 def _touch_sidecar(vault_dir, hash_key):
     """Bump last_accessed_at on cache hit. Silent no-op if the sidecar is missing (pre-migration entry)."""
-    sidecar_path = os.path.join(vault_dir, f"{hash_key}{SIDECAR_SUFFIX}")
+    _validate_hash_key(hash_key)
+    sidecar_path = _safe_vault_path(vault_dir, f"{hash_key}{SIDECAR_SUFFIX}")
     if not os.path.exists(sidecar_path):
         return
     try:
         with open(sidecar_path, "r", encoding="utf-8") as f:
             sidecar = json.load(f)
+        if not isinstance(sidecar, dict):
+            return
         sidecar["last_accessed_at"] = datetime.now(timezone.utc).isoformat()
         tmp_path = sidecar_path + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -227,12 +315,14 @@ class APICostTracker:
         with FileLock(lock_file, timeout=10):
             costs = {}
 
-            if os.path.exists(log_file) and not reset_budget:
+            if os.path.exists(log_file):
                 try:
-                    with open(log_file, "r") as f:
+                    with open(log_file, "r", encoding="utf-8") as f:
                         raw = json.load(f)
-                    costs = {k: Decimal(str(v)) for k, v in raw.items()}
-                except json.JSONDecodeError as e:
+                    if not isinstance(raw, dict):
+                        raise ValueError(f"Expected JSON object in ledger, got {type(raw).__name__}")
+                    costs = {str(k): Decimal(str(v)) for k, v in raw.items()}
+                except (json.JSONDecodeError, ValueError, TypeError, InvalidOperation) as e:
                     print(f"⚠️ [API Cost Tracker] Corrupted ledger, backing up and resetting. Error: {e}")
                     backup_path = log_file + f".corrupt.{int(time.time())}"
                     os.replace(log_file, backup_path)
@@ -244,9 +334,9 @@ class APICostTracker:
             if reset_budget:
                 if costs:
                     archive_path = os.path.join(log_dir, f"api_costs_archive_{int(time.time())}.json")
-                    with open(archive_path, "w") as f:
+                    with open(archive_path, "w", encoding="utf-8") as f:
                         json.dump({k: str(v) for k, v in costs.items()}, f, indent=4)
-                    print(f"📋 [API Cost Tracker] Budget reset. Previous ledger archived.")
+                    print("📋 [API Cost Tracker] Budget reset. Previous ledger archived.")
                 costs = {}
 
             current_total = sum(costs.values(), Decimal("0"))
@@ -270,7 +360,7 @@ class APICostTracker:
 
             # Atomic write: temp file then replace
             tmp_file = log_file + ".tmp"
-            with open(tmp_file, "w") as f:
+            with open(tmp_file, "w", encoding="utf-8") as f:
                 json.dump({k: str(v) for k, v in costs.items()}, f, indent=4)
             os.replace(tmp_file, log_file)
 
@@ -282,7 +372,7 @@ class APICostTracker:
                 "cost": str(cost),
                 "running_total": str(new_total),
             }
-            with open(tx_log_file, "a") as f:
+            with open(tx_log_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(tx) + "\n")
 
         remaining = limit - new_total
@@ -317,7 +407,7 @@ class DeterministicHashVault:
 
     def _hash_tensor(self, hash_obj, tensor):
         """Hash full tensor content deterministically including dtype and shape metadata."""
-        t = tensor.contiguous().cpu()
+        t = tensor.detach().contiguous().cpu()
         hash_obj.update(f"__tensor:{t.dtype}:{list(t.shape)}:".encode("utf-8"))
         try:
             hash_obj.update(t.numpy().tobytes())
@@ -326,18 +416,27 @@ class DeterministicHashVault:
             hash_obj.update(bytes(t.untyped_storage()))
 
     def _hash_value(self, hash_obj, value):
-        """Recursively hash any value — handles tensors, dicts, lists, and primitives."""
+        """Recursively hash any value — handles tensors, dicts, sets, lists, and primitives."""
         if isinstance(value, torch.Tensor):
             self._hash_tensor(hash_obj, value)
         elif isinstance(value, dict):
             hash_obj.update(b"__dict:")
-            for key in sorted(value.keys()):
+            for key in sorted(value.keys(), key=lambda k: (type(k).__name__, str(k))):
                 hash_obj.update(str(key).encode("utf-8"))
                 self._hash_value(hash_obj, value[key])
         elif isinstance(value, (list, tuple)):
             hash_obj.update(b"__seq:")
             for item in value:
                 self._hash_value(hash_obj, item)
+        elif isinstance(value, (set, frozenset)):
+            hash_obj.update(b"__set:")
+            elem_hashes = []
+            for item in value:
+                item_hash = hashlib.sha256()
+                self._hash_value(item_hash, item)
+                elem_hashes.append(item_hash.digest())
+            for digest in sorted(elem_hashes):
+                hash_obj.update(digest)
         else:
             hash_obj.update(str(value).encode("utf-8"))
 
@@ -365,12 +464,13 @@ class DeterministicHashVault:
                 hash_obj.update(f"__slot{slot_idx}:".encode("utf-8"))
                 self._hash_value(hash_obj, value)
 
-        hash_key = hash_obj.hexdigest()
+        hash_key = _validate_hash_key(hash_obj.hexdigest())
 
         vault_dir = os.path.join(folder_paths.get_output_directory(), "hash_vault")
         os.makedirs(vault_dir, exist_ok=True)
-        file_path = os.path.join(vault_dir, f"{hash_key}.pt")
-        lock_path = file_path + ".lock"
+        file_path = _safe_vault_path(vault_dir, f"{hash_key}.pt")
+        lock_path = _safe_vault_path(vault_dir, f"{hash_key}.pt.lock")
+        cleanup_lock = False
 
         with FileLock(lock_path, timeout=10):
             if os.path.exists(file_path):
@@ -382,22 +482,27 @@ class DeterministicHashVault:
                             f"⏰ [API Vault] Cache expired for {hash_key[:8]} "
                             f"(age: {file_age_hours:.1f}h > TTL: {cache_ttl_hours:.1f}h)"
                         )
-                        os.remove(file_path)
-                        return (None, 0, hash_key)
-
-                try:
-                    # weights_only=False is required because cache may contain dicts/lists
-                    # alongside tensors.  Safe here — we only load files our own save node wrote.
-                    cached_data = torch.load(file_path, map_location="cpu", weights_only=False)
-                    _touch_sidecar(vault_dir, hash_key)
-                    print(f"🟢 [API Vault] Cache Hit! Hash: {hash_key[:8]}")
-                    return (cached_data, 1, hash_key)
-                except Exception as e:
-                    print(f"⚠️ [API Vault] Corrupted cache for {hash_key[:8]}, removing. Error: {e}")
+                        _cleanup_vault_files(vault_dir, hash_key)
+                        cleanup_lock = True
+                if not cleanup_lock:
                     try:
-                        os.remove(file_path)
-                    except OSError:
-                        pass
+                        cached_data = _safe_torch_load(file_path)
+                        _touch_sidecar(vault_dir, hash_key)
+                        print(f"🟢 [API Vault] Cache Hit! Hash: {hash_key[:8]}")
+                        return (cached_data, 1, hash_key)
+                    except UnsafePickleError:
+                        raise
+                    except Exception as e:
+                        print(f"⚠️ [API Vault] Corrupted cache for {hash_key[:8]}, removing. Error: {e}")
+                        _cleanup_vault_files(vault_dir, hash_key)
+                        cleanup_lock = True
+
+        if cleanup_lock:
+            try:
+                if os.path.exists(lock_path):
+                    os.remove(lock_path)
+            except OSError:
+                pass
 
         print(f"🔴 [API Vault] Cache Miss! Hash: {hash_key[:8]}")
         return (None, 0, hash_key)
@@ -432,7 +537,7 @@ class HashVaultSave:
     def _to_cpu(self, data):
         """Recursively move all tensors to CPU for portable serialization."""
         if isinstance(data, torch.Tensor):
-            return data.cpu()
+            return data.detach().cpu()
         elif isinstance(data, dict):
             return {k: self._to_cpu(v) for k, v in data.items()}
         elif isinstance(data, list):
@@ -442,11 +547,12 @@ class HashVaultSave:
         return data
 
     def save_to_vault(self, hash_key, api_output, label=""):
+        hash_key = _validate_hash_key(hash_key)
         vault_dir = os.path.join(folder_paths.get_output_directory(), "hash_vault")
         os.makedirs(vault_dir, exist_ok=True)
-        file_path = os.path.join(vault_dir, f"{hash_key}.pt")
-        lock_path = file_path + ".lock"
-        tmp_path = file_path + ".tmp"
+        file_path = _safe_vault_path(vault_dir, f"{hash_key}.pt")
+        lock_path = _safe_vault_path(vault_dir, f"{hash_key}.pt.lock")
+        tmp_path = _safe_vault_path(vault_dir, f"{hash_key}.pt.tmp")
 
         # Move to CPU for portable serialization
         cpu_data = self._to_cpu(api_output)

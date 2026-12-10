@@ -14,13 +14,14 @@ It's a circuit breaker for your wallet. Wire your prompt or image through this n
 
 Set a `$ Budget Limit` and `$ Cost Per Run`, and a persistent ledger tracks every charge; if the next run would exceed the budget, execution halts before the API gets billed. The arithmetic runs on `decimal.Decimal` internally, so there's no floating-point drift on large batch runs. Every charge is appended to `api_transactions.jsonl` with a timestamp, for a full audit trail. Resetting the budget archives the previous ledger instead of discarding it. File locking prevents corruption when multiple ComfyUI instances share the same output directory.
 
-### 2. The Deterministic Hash Vault Suite (3 nodes)
+### 2. The Deterministic Hash Vault Suite (4 nodes)
 
 ComfyUI's native caching often breaks with external API nodes (dynamic timestamps, non-deterministic seeds). The Hash Vault is a disk-caching layer that hashes your prompt, parameters, and input tensors.
 
 - **Hash Vault (Check Cache):** hashes any combination of a prompt STRING and up to four `any_input` slots. Wire an image, a converted-widget dropdown, a converted-widget float, whatever defines uniqueness for your API call. All inputs are optional; any subset you connect factors into the cache key. No prompt? Hash on image and widget values alone.
 - **Lazy API Switch:** uses ComfyUI's `{"lazy": True}` evaluation engine. On a cache hit, this switch prevents the upstream API node from executing, so you save money and time.
 - **Hash Vault (Save Result):** writes new API outputs to the vault for future cache hits.
+- **Hash Vault Label Builder:** concatenates up to four any-type inputs into a clean label string for the Hash Vault Browser.
 
 #### Key features
 
@@ -66,8 +67,8 @@ Existing `.pt` files have no sidecar. To backfill:
 python tools/migrate_hash_vault.py --dry-run       # preview
 python tools/migrate_hash_vault.py                 # execute
 
-# Override the vault location:
-python tools/migrate_hash_vault.py --vault-dir "F:/path/to/output/hash_vault"
+# Override the vault location (or set COMFYUI_HASH_VAULT_DIR):
+python tools/migrate_hash_vault.py --vault-dir "path/to/ComfyUI/output/hash_vault"
 ```
 
 Orphan entries are labelled `(legacy)` by default and assigned `created_at` from file mtime.

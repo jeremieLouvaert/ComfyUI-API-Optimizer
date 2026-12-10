@@ -12,6 +12,7 @@ load, and the sidecar already carries everything the browser UI needs.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from typing import Any
@@ -54,6 +55,12 @@ def _list_entries() -> list[dict[str, Any]]:
         except (OSError, json.JSONDecodeError):
             continue
 
+        if not isinstance(sidecar, dict):
+            continue
+
+        if not isinstance(sidecar.get("hash_key"), str) or not sidecar["hash_key"]:
+            sidecar["hash_key"] = hash_key
+
         pt_path = os.path.join(vault, f"{hash_key}.pt")
         pt_size = os.path.getsize(pt_path) if os.path.exists(pt_path) else 0
 
@@ -61,17 +68,18 @@ def _list_entries() -> list[dict[str, Any]]:
         sidecar["pt_exists"] = pt_size > 0
         entries.append(sidecar)
 
-    entries.sort(key=lambda e: e.get("last_accessed_at", ""), reverse=True)
+    entries.sort(key=lambda e: str(e.get("last_accessed_at") or ""), reverse=True)
     return entries
 
 
-if PromptServer is not None and web is not None:
+if PromptServer is not None and getattr(PromptServer, "instance", None) is not None and web is not None:
     routes = PromptServer.instance.routes
 
     @routes.get("/akurate/hash_vault/list")
     async def hash_vault_list(request):
         try:
-            data = _list_entries()
+            data = await asyncio.to_thread(_list_entries)
             return web.json_response({"entries": data, "count": len(data)})
         except Exception as e:
-            return web.json_response({"error": str(e)}, status=500)
+            print(f"[API Vault Browser] Failed to list vault entries: {e}")
+            return web.json_response({"error": "Failed to list hash vault entries"}, status=500)

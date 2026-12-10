@@ -1,5 +1,5 @@
 from .api_optimizer_nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
-from . import hash_vault_browser  # registers the /akurate/hash_vault/list route
+from . import hash_vault_browser  # noqa: F401 - registers the /akurate/hash_vault/list route
 
 WEB_DIRECTORY = "./web"
 

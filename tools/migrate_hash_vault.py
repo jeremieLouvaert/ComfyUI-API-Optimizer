@@ -10,7 +10,7 @@ mtime as `created_at` and `"(legacy)"` as `label`.
 
 Usage (from the pack root, using the ComfyUI embedded Python):
     python tools/migrate_hash_vault.py
-    python tools/migrate_hash_vault.py --vault-dir "F:/path/to/output/hash_vault"
+    python tools/migrate_hash_vault.py --vault-dir "/path/to/ComfyUI/output/hash_vault"
     python tools/migrate_hash_vault.py --dry-run
 """
 from __future__ import annotations
@@ -22,8 +22,6 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-import torch
-
 SCRIPT_DIR = Path(__file__).resolve().parent
 PACK_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PACK_ROOT))
@@ -33,12 +31,20 @@ from api_optimizer_nodes import (  # noqa: E402
     THUMBNAIL_SUFFIX,
     _find_image_tensor,
     _generate_thumbnail,
+    _safe_torch_load,
     _summarize_payload,
+    _validate_hash_key,
 )
 
-DEFAULT_VAULT_DIR = Path(
-    "F:/ComfyUI_windows_portable_nvidia/ComfyUI_windows_portable/ComfyUI/output/hash_vault"
-)
+
+def _default_vault_dir() -> Path:
+    env_dir = os.environ.get("COMFYUI_HASH_VAULT_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return PACK_ROOT.parent.parent / "output" / "hash_vault"
+
+
+DEFAULT_VAULT_DIR = _default_vault_dir()
 LEGACY_LABEL = "(legacy)"
 
 
@@ -71,6 +77,13 @@ def migrate_vault(vault_dir: Path, label: str, dry_run: bool) -> dict:
     for pt_path in sorted(vault_dir.glob("*.pt")):
         stats["scanned"] += 1
         hash_key = pt_path.stem
+        try:
+            _validate_hash_key(hash_key)
+        except ValueError as e:
+            print(f"[migrate] SKIPPED invalid filename {pt_path.name}: {e}")
+            stats["failed"] += 1
+            continue
+
         sidecar_path = vault_dir / f"{hash_key}{SIDECAR_SUFFIX}"
         thumbnail_path = vault_dir / f"{hash_key}{THUMBNAIL_SUFFIX}"
 
@@ -87,7 +100,7 @@ def migrate_vault(vault_dir: Path, label: str, dry_run: bool) -> dict:
                 stats["migrated"] += 1
                 continue
 
-            cached_data = torch.load(pt_path, map_location="cpu", weights_only=False)
+            cached_data = _safe_torch_load(pt_path)
             sidecar = build_sidecar(hash_key, cached_data, label, created_iso)
 
             image_tensor = _find_image_tensor(cached_data)

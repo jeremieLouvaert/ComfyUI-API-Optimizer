@@ -2,7 +2,10 @@ import { app } from "../../scripts/app.js";
 
 const LIST_URL = "/akurate/hash_vault/list";
 const THUMB_URL = (hash, name) =>
-    `/view?filename=${encodeURIComponent(name)}&type=output&subfolder=hash_vault&rand=${hash.slice(0, 8)}`;
+    `/view?filename=${encodeURIComponent(name)}&type=output&subfolder=hash_vault&rand=${(hash || "").slice(0, 8)}`;
+
+let activeDismiss = null;
+let isOpening = false;
 
 const STYLE = `
 .akurate-hv-backdrop {
@@ -113,6 +116,7 @@ function showToast(text) {
 }
 
 function buildCard(entry) {
+    const hashKey = typeof entry.hash_key === "string" ? entry.hash_key : "";
     const card = document.createElement("div");
     card.className = "akurate-hv-card";
 
@@ -120,7 +124,7 @@ function buildCard(entry) {
     thumb.className = "akurate-hv-thumb";
     if (entry.thumbnail) {
         const img = document.createElement("img");
-        img.src = THUMB_URL(entry.hash_key, entry.thumbnail);
+        img.src = THUMB_URL(hashKey, entry.thumbnail);
         img.loading = "lazy";
         img.onerror = () => {
             thumb.innerHTML = "";
@@ -142,7 +146,7 @@ function buildCard(entry) {
         label.textContent = entry.label;
     } else {
         label.classList.add("empty");
-        label.textContent = entry.hash_key.slice(0, 12);
+        label.textContent = hashKey ? hashKey.slice(0, 12) : "(unknown)";
     }
 
     const sub = document.createElement("div");
@@ -154,8 +158,12 @@ function buildCard(entry) {
     card.appendChild(meta);
 
     card.addEventListener("click", () => {
-        navigator.clipboard.writeText(entry.hash_key).then(
-            () => showToast(`Hash copied: ${entry.hash_key.slice(0, 12)}…`),
+        if (!hashKey) {
+            showToast("Missing hash key");
+            return;
+        }
+        navigator.clipboard.writeText(hashKey).then(
+            () => showToast(`Hash copied: ${hashKey.slice(0, 12)}…`),
             () => showToast("Copy failed — selection blocked"),
         );
     });
@@ -164,6 +172,10 @@ function buildCard(entry) {
 }
 
 function buildModal(entries) {
+    if (activeDismiss) {
+        activeDismiss();
+    }
+
     const backdrop = document.createElement("div");
     backdrop.className = "akurate-hv-backdrop";
 
@@ -200,7 +212,8 @@ function buildModal(entries) {
         let shown = 0;
         for (const entry of entries) {
             if (needle) {
-                const hay = (entry.label || "").toLowerCase() + " " + entry.hash_key.toLowerCase();
+                const hashKey = typeof entry.hash_key === "string" ? entry.hash_key : "";
+                const hay = (entry.label || "").toLowerCase() + " " + hashKey.toLowerCase();
                 if (!hay.includes(needle)) continue;
             }
             grid.appendChild(buildCard(entry));
@@ -220,11 +233,15 @@ function buildModal(entries) {
     function dismiss() {
         backdrop.remove();
         document.removeEventListener("keydown", onKey);
+        if (activeDismiss === dismiss) {
+            activeDismiss = null;
+        }
     }
     function onKey(e) {
         if (e.key === "Escape") dismiss();
     }
 
+    activeDismiss = dismiss;
     close.addEventListener("click", dismiss);
     backdrop.addEventListener("click", (e) => { if (e.target === backdrop) dismiss(); });
     document.addEventListener("keydown", onKey);
@@ -236,6 +253,8 @@ function buildModal(entries) {
 }
 
 async function openBrowser() {
+    if (isOpening) return;
+    isOpening = true;
     injectStyle();
     try {
         const resp = await fetch(LIST_URL);
@@ -247,6 +266,8 @@ async function openBrowser() {
         buildModal(data.entries || []);
     } catch (e) {
         showToast(`Vault list failed: ${e.message}`);
+    } finally {
+        isOpening = false;
     }
 }
 
